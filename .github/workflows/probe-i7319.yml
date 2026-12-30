@@ -1,0 +1,62 @@
+name: Expert kernel probe
+
+on:
+  push:
+    branches: [probe/i7319]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+        kernel: [before, after]
+        exclude:
+          - os: macos-15
+            kernel: before
+    name: ${{ matrix.os }} ${{ matrix.kernel }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -e ".[mcp]" "pytest<9.2" pytest-asyncio
+      - name: Probe
+        env:
+          KERNEL: ${{ matrix.kernel }}
+        run: |
+          sw_vers -productVersion
+          python -c "import mlx.core as mx; print(mx.__version__, mx.device_info()['device_name'])"
+          run() {
+            perl -e 'alarm shift; exec @ARGV' "$1" python -m pytest -q -p no:cacheprovider --no-header "${@:3}" > out.txt 2>&1 < /dev/null
+            code=$?
+            why=$(grep -oE "kIOGPUCommandBufferCallbackError[A-Za-z]+|No Metal device|AssertionError|error: .*" out.txt | sort | uniq -c | tr -s ' ' | tr '\n' ';' | cut -c1-200)
+            echo "RESULT $KERNEL exit=$code $2 | $(tail -1 out.txt | cut -c1-110) | $why"
+          }
+          set +e
+          G="grouped_rows_are_as_close or grouped_rows_leave_out"
+          W=tests/test_qwen35_moe_verify_window.py
+          if [ "$KERNEL" = after ]; then
+            run 400 grouped "$W" -k "$G"
+            run 400 hyper_connections tests/test_qwen4_hc_fused.py
+            run 300 prompt_tiles tests/test_qwen35_moe_weighted_sum.py
+            sed -i '' '/^pytestmark = .*oQh kernels not built/d' tests/test_oqh.py
+            run 400 trellis tests/test_oqh.py -k "trellis_linear or trellis_moe or stacked_siblings"
+            grep -E "^(FAILED|ERROR)" out.txt | cut -c1-200 | head -20
+          else
+            git checkout -q HEAD~2 -- omlx/patches/qwen35_moe_grouped_rows.py
+            run 200 grouped-4-16 "$W" -k "grouped_rows_are_as_close and matrix-4-16"
+            run 200 grouped-4-300 "$W" -k "grouped_rows_are_as_close and matrix-4-300"
+          fi
+          exit 0
